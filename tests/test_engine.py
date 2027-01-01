@@ -215,7 +215,7 @@ async def test_lamps_that_should_be_on_after_a_groupcast() -> None:
         ZONE, palette(), [(lamp(1), CONTENT_A), (lamp(2), CONTENT_B)], speed=0.5
     )
 
-    transport.answers[lamp(4).ieee] = [STATUS_INSUFFICIENT_SPACE, STATUS_INSUFFICIENT_SPACE]
+    transport.answers[lamp(4).ieee] = [STATUS_INSUFFICIENT_SPACE] * 3
     contents = [
         (lamp(1), WHITE),
         (lamp(2), OFF),
@@ -224,14 +224,18 @@ async def test_lamps_that_should_be_on_after_a_groupcast() -> None:
         (RELAY, WHITE),
     ]
     await engine.async_recall(ZONE, 0x20, contents, Setter(transport))
+    await engine.async_recall(ZONE, 0x20, contents, Setter(transport))
     await engine.async_recall(ZONE, 0x20, contents, Setter(transport), brightness=100)
 
     assert transport.expected_on == [
         # not the lamp that could not store the scene
         [lamp(1)],
-        # nor the lamp that is off in the scene and the on/off light
+        # nor the lamp that is off in the scene, the on/off light and the other lamp, which was
+        # set to the scene to store it
+        [lamp(1)],
+        # the other lamp only gets the recall now
         [lamp(1), OTHER],
-        # nor the lamp that gets unicasts
+        # not the lamp that gets unicasts
         [lamp(1)],
     ]
 

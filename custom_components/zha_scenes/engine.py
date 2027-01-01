@@ -526,8 +526,10 @@ class SceneEngine:
             missing += await self._async_store_state(zone, group_id, scene_id, to_store, set_lamp)
 
             skipped = {lamp.ieee for lamp, _ in missing}
+            # lamps that were just set to the scene are on without the recall
+            excluded = skipped | {lamp.ieee for lamp, _ in to_store}
             expect_on = [
-                lamp for lamp, content in dimmable if content.on and lamp.ieee not in skipped
+                lamp for lamp, content in dimmable if content.on and lamp.ieee not in excluded
             ]
             hue = [lamp for lamp, _ in dimmable if lamp.hue_effects]
             if brightness is not None and hue:
