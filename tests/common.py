@@ -1,5 +1,7 @@
 """Helpers shared by the tests."""
 
+from collections.abc import Sequence
+
 from custom_components.zha_scenes.engine import TransportError
 from custom_components.zha_scenes.models import (
     ColorTemperature,
@@ -65,6 +67,8 @@ class FakeTransport:
         # manufacturer specific (Signify) unicasts
         self.signify_requests: list[tuple[str, int, bytes]] = []
         self.groupcasts: list[tuple[int, bytes]] = []
+        # lamps that should be on after each Recall Scene or Signify scene groupcast
+        self.expected_on: list[list[Lamp]] = []
         # Signify scene commands sent to one lamp
         self.unicasts: list[tuple[str, bytes]] = []
         # other commands sent without waiting for a response: (ieee or group, cluster, command,
@@ -103,8 +107,11 @@ class FakeTransport:
             raise TransportError("no response")
         return features
 
-    async def async_start_dynamic(self, group_id: int, payload: bytes) -> None:
+    async def async_start_dynamic(
+        self, group_id: int, payload: bytes, *, expect_on: Sequence[Lamp]
+    ) -> None:
         """Record a groupcast."""
+        self.expected_on.append(list(expect_on))
         self.groupcasts.append((group_id, payload))
 
     async def async_start_dynamic_lamp(self, lamp: Lamp, payload: bytes) -> None:
@@ -120,9 +127,17 @@ class FakeTransport:
             raise TransportError("not sent")
 
     async def async_group_command(
-        self, group_id: int, cluster_id: int, command_id: int, payload: bytes
+        self,
+        group_id: int,
+        cluster_id: int,
+        command_id: int,
+        payload: bytes,
+        *,
+        expect_on: Sequence[Lamp] = (),
     ) -> None:
         """Record a groupcast command."""
+        if expect_on:
+            self.expected_on.append(list(expect_on))
         self.group_commands.append((group_id, cluster_id, command_id, payload))
 
     def assume_state(self, lamp: Lamp, level: int | None) -> None:

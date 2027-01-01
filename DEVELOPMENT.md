@@ -208,6 +208,11 @@ and the write is retried once.
   (so ZHA's request handling, retries and response matching apply) and the groupcast through the zigpy
   group, like ZHA's own group commands. A failed send is tried again after a short pause, so a busy
   channel can clear: the unicasts through those retries, the groupcast here.
+- **A groupcast that may be lost is checked.** Lamps do not answer a groupcast; the radio only hears other
+  devices repeat it. When it hears none it repeats the groupcast itself and then still reports it as sent,
+  which takes over a second instead of a fraction of one. After such a start one lamp that should be on is
+  read, and the groupcast is sent again while that lamp is off. A zone that was already on can still miss
+  a scene this way.
 - **No polling or state tracking.** Lamps do not report a running palette, so the select entity shows the
   scene started last, by any entity or service. Lamps can also report that they are on up to 15 minutes
   late. The lamps a scene started on are therefore shown on at its level right away, like ZHA does for the

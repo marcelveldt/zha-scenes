@@ -208,6 +208,34 @@ async def test_started_lamps_are_shown_on_at_the_scene_level() -> None:
     assert transport.assumed == {lamp(1).ieee: 100, lamp(2).ieee: 100}
 
 
+async def test_lamps_that_should_be_on_after_a_groupcast() -> None:
+    transport, _, engine = _engine()
+    transport.answers[lamp(2).ieee] = [None]
+    await engine.async_start(
+        ZONE, palette(), [(lamp(1), CONTENT_A), (lamp(2), CONTENT_B)], speed=0.5
+    )
+
+    transport.answers[lamp(4).ieee] = [STATUS_INSUFFICIENT_SPACE, STATUS_INSUFFICIENT_SPACE]
+    contents = [
+        (lamp(1), WHITE),
+        (lamp(2), OFF),
+        (OTHER, WHITE),
+        (lamp(4), WHITE),
+        (RELAY, WHITE),
+    ]
+    await engine.async_recall(ZONE, 0x20, contents, Setter(transport))
+    await engine.async_recall(ZONE, 0x20, contents, Setter(transport), brightness=100)
+
+    assert transport.expected_on == [
+        # not the lamp that could not store the scene
+        [lamp(1)],
+        # nor the lamp that is off in the scene and the on/off light
+        [lamp(1), OTHER],
+        # nor the lamp that gets unicasts
+        [lamp(1)],
+    ]
+
+
 async def test_single_light_zone_starts_with_a_unicast() -> None:
     transport, cache, engine = _engine()
     contents = [(lamp(1), CONTENT_A)]
