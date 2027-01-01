@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.zha.helpers import (
@@ -58,6 +59,9 @@ SIGNIFY_MANUFACTURERS = frozenset({"Philips", "Signify Netherlands B.V."})
 # retries of a failed send and the seconds between them, long enough for a busy channel to clear
 SEND_RETRIES = 2
 SEND_RETRY_DELAY = 0.5
+# a groupcast that other devices are heard repeating is sent well within this many seconds; one
+# that nobody repeats takes longer and may have reached no lamp
+GROUPCAST_CONFIRM_TIME = 1.0
 
 
 class ZhaSceneTransport:
@@ -105,28 +109,19 @@ class ZhaSceneTransport:
 
         :raises TransportError: The lamp did not answer or did not report the bitmap.
         """
-        device = _gateway_proxy(self._hass).gateway.devices[EUI64.convert(lamp.ieee)]
-        cluster = device.device.endpoints[lamp.endpoint_id].in_clusters[CLUSTER_HUE_EFFECTS]
-        try:
-            response = await cluster.read_attributes_raw(
-                [ATTR_HUE_FEATURES],
-                manufacturer=MANUFACTURER_SIGNIFY,
-                retries=SEND_RETRIES,
-                retry_delay=SEND_RETRY_DELAY,
-            )
-        except (ZigbeeException, TimeoutError) as err:
-            raise TransportError(str(err) or type(err).__name__) from err
-        # a lamp that rejects the read answers with a default response instead
-        records = response.status_records if isinstance(response, ReadAttributesResponse) else []
-        if not records or records[0].status != Status.SUCCESS:
-            raise TransportError(f"no features in {response}")
-        return int(records[0].value.value)
+        cluster = self._in_clusters(lamp)[CLUSTER_HUE_EFFECTS]
+        return await _async_read(
+            cluster, ATTR_HUE_FEATURES, manufacturer=MANUFACTURER_SIGNIFY, retries=SEND_RETRIES
+        )
 
-    async def async_start_dynamic(self, group_id: int, payload: bytes) -> None:
+    async def async_start_dynamic(
+        self, group_id: int, payload: bytes, *, expect_on: Sequence[Lamp]
+    ) -> None:
         """
         Groupcast the Signify scene command to a Zigbee group.
 
         :param payload: From `dynamic_palette_payload` or `hue_recall_payload`.
+        :param expect_on: See `async_group_command`.
         :raises TransportError: The frame could not be sent.
         """
         await self.async_group_command(
@@ -135,6 +130,7 @@ class ZhaSceneTransport:
             CMD_DYNAMIC_PALETTE,
             payload,
             manufacturer=MANUFACTURER_SIGNIFY,
+            expect_on=expect_on,
         )
 
     async def async_start_dynamic_lamp(self, lamp: Lamp, payload: bytes) -> None:
@@ -190,11 +186,14 @@ class ZhaSceneTransport:
         payload: bytes,
         *,
         manufacturer: int | None = None,
+        expect_on: Sequence[Lamp] = (),
     ) -> None:
         """
         Groupcast a cluster command to a Zigbee group.
 
         :param manufacturer: Manufacturer code of a manufacturer specific command.
+        :param expect_on: Lamps that are on once they received the command. When the network does
+            not confirm the groupcast and one of them is still off, it is sent again.
         :raises TransportError: The frame could not be sent.
         """
         group = _gateway_proxy(self._hass).gateway.groups[group_id].zigpy_group
@@ -204,6 +203,7 @@ class ZhaSceneTransport:
         )
         try:
             for attempt in range(SEND_RETRIES + 1):
+                started = monotonic()
                 try:
                     await group.request(  # type: ignore[no-untyped-call]
                         zha_profile.PROFILE_ID, cluster_id, tsn, frame
@@ -213,8 +213,14 @@ class ZhaSceneTransport:
                         raise
                     _LOGGER.debug("Groupcast to group 0x%04x not sent: %s", group_id, err)
                     await asyncio.sleep(SEND_RETRY_DELAY)
-                else:
+                    continue
+                if (
+                    attempt == SEND_RETRIES
+                    or monotonic() - started < GROUPCAST_CONFIRM_TIME
+                    or not await self._async_still_off(expect_on)
+                ):
                     return
+                _LOGGER.debug("Groupcast to group 0x%04x did not reach the lamps", group_id)
         except (ZigbeeException, TimeoutError) as err:
             raise TransportError(str(err) or type(err).__name__) from err
 
@@ -231,11 +237,32 @@ class ZhaSceneTransport:
             # ZHA ignores state updates of a light that is still fading
             light.transition_off()  # type: ignore[no-untyped-call]
             light.async_transition_complete()
-        device = proxy.gateway.devices[EUI64.convert(lamp.ieee)]
-        clusters = device.device.endpoints[lamp.endpoint_id].in_clusters
+        clusters = self._in_clusters(lamp)
         if level is not None and (cluster := clusters.get(CLUSTER_LEVEL)) is not None:
             cluster.update_attribute(LevelControl.AttributeDefs.current_level.id, level)
         clusters[CLUSTER_ON_OFF].update_attribute(OnOff.AttributeDefs.on_off.id, level is not None)
+
+    async def _async_still_off(self, lamps: Sequence[Lamp]) -> bool:
+        """Ask one of the lamps whether it is off; return False when it does not answer."""
+        if not lamps:
+            return False
+        on_off = OnOff.AttributeDefs.on_off.id
+        # a lamp that was on before says nothing about the command
+        cluster = min(
+            (self._in_clusters(lamp)[CLUSTER_ON_OFF] for lamp in lamps),
+            key=lambda cluster: bool(cluster.get(on_off)),
+        )
+        try:
+            # asked once, so a lamp without power does not hold up the start for long
+            return not await _async_read(cluster, on_off, retries=0)
+        except TransportError as err:
+            _LOGGER.debug("Cannot read whether a lamp is on: %s", err)
+            return False
+
+    def _in_clusters(self, lamp: Lamp) -> Any:  # noqa: ANN401
+        """Return the zigpy input clusters of a lamp by cluster id."""
+        device = _gateway_proxy(self._hass).gateway.devices[EUI64.convert(lamp.ieee)]
+        return device.device.endpoints[lamp.endpoint_id].in_clusters
 
 
 @callback
@@ -352,6 +379,34 @@ def _gateway_proxy(hass: HomeAssistant) -> ZHAGatewayProxy:
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="zha_not_ready"
         ) from err
+
+
+async def _async_read(
+    cluster: Any,  # noqa: ANN401
+    attribute: int,
+    *,
+    retries: int,
+    manufacturer: int | None = None,
+) -> int:
+    """
+    Read a numeric attribute of a lamp's cluster from the lamp.
+
+    :raises TransportError: The lamp did not answer or did not report the attribute.
+    """
+    try:
+        response = await cluster.read_attributes_raw(
+            [attribute],
+            manufacturer=manufacturer,
+            retries=retries,
+            retry_delay=SEND_RETRY_DELAY,
+        )
+    except (ZigbeeException, TimeoutError) as err:
+        raise TransportError(str(err) or type(err).__name__) from err
+    # a lamp that rejects the read answers with a default response instead
+    records = response.status_records if isinstance(response, ReadAttributesResponse) else []
+    if not records or records[0].status != Status.SUCCESS:
+        raise TransportError(f"no attribute 0x{attribute:04x} in {response}")
+    return int(records[0].value.value)
 
 
 def _group(proxy: ZHAGatewayProxy, group_id: int) -> Group:

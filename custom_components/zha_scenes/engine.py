@@ -88,11 +88,14 @@ class SceneTransport(Protocol):
         :raises TransportError: The lamp did not answer or did not report the bitmap.
         """
 
-    async def async_start_dynamic(self, group_id: int, payload: bytes) -> None:
+    async def async_start_dynamic(
+        self, group_id: int, payload: bytes, *, expect_on: Sequence[Lamp]
+    ) -> None:
         """
         Groupcast the Signify scene command to a Zigbee group.
 
         :param payload: From `dynamic_palette_payload` or `hue_recall_payload`.
+        :param expect_on: See `async_group_command`.
         :raises TransportError: The frame could not be sent.
         """
 
@@ -114,11 +117,19 @@ class SceneTransport(Protocol):
         """
 
     async def async_group_command(
-        self, group_id: int, cluster_id: int, command_id: int, payload: bytes
+        self,
+        group_id: int,
+        cluster_id: int,
+        command_id: int,
+        payload: bytes,
+        *,
+        expect_on: Sequence[Lamp] = (),
     ) -> None:
         """
         Groupcast a cluster command to a Zigbee group.
 
+        :param expect_on: Lamps that are on once they received the command. When the network does
+            not confirm the groupcast and one of them is still off, it is sent again.
         :raises TransportError: The frame could not be sent.
         """
 
@@ -424,7 +435,9 @@ class SceneEngine:
                 for lamp in lamps:
                     await self._transport.async_start_dynamic_lamp(lamp, payload)
             else:
-                await self._transport.async_start_dynamic(zone.group_id, payload)
+                await self._transport.async_start_dynamic(
+                    zone.group_id, payload, expect_on=[lamp for lamp in lamps if lamp not in failed]
+                )
             # the groupcast is not answered and lamps can report late
             for lamp, content in contents:
                 if lamp not in failed:
@@ -512,6 +525,12 @@ class SceneEngine:
                     missing.append((lamp, content))
             missing += await self._async_store_state(zone, group_id, scene_id, to_store, set_lamp)
 
+            skipped = {lamp.ieee for lamp, _ in missing}
+            # lamps that were just set to the scene are on without the recall
+            excluded = skipped | {lamp.ieee for lamp, _ in to_store}
+            expect_on = [
+                lamp for lamp, content in dimmable if content.on and lamp.ieee not in excluded
+            ]
             hue = [lamp for lamp, _ in dimmable if lamp.hue_effects]
             if brightness is not None and hue:
                 # Hue lamps take the scene at the brightness in one command; a Move to Level after
@@ -523,9 +542,12 @@ class SceneEngine:
                     for lamp in hue:
                         await self._transport.async_start_dynamic_lamp(lamp, payload)
                 else:
-                    await self._transport.async_start_dynamic(zone.group_id, payload)
+                    await self._transport.async_start_dynamic(
+                        zone.group_id,
+                        payload,
+                        expect_on=[lamp for lamp in expect_on if lamp.hue_effects],
+                    )
                 # unicasts to the other lamps, so the Hue lamps do not get the Recall Scene
-                skipped = {lamp.ieee for lamp, _ in missing}
                 others = [
                     (lamp, content)
                     for lamp, content in dimmable
@@ -539,7 +561,9 @@ class SceneEngine:
                 missing += [entry for entry, ok in zip(others, sent, strict=True) if not ok]
             else:
                 payload = recall_scene_payload(group_id, scene_id, transition)
-                await self._async_send(zone, dimmable, CLUSTER_SCENES, CMD_RECALL_SCENE, payload)
+                await self._async_send(
+                    zone, dimmable, CLUSTER_SCENES, CMD_RECALL_SCENE, payload, expect_on=expect_on
+                )
                 if brightness is not None:
                     payload = move_to_level_payload(brightness, fade)
                     await self._async_send(
@@ -672,6 +696,8 @@ class SceneEngine:
         cluster_id: int,
         command_id: int,
         payload: bytes,
+        *,
+        expect_on: Sequence[Lamp] = (),
     ) -> None:
         """Groupcast a command to the zone's group, or unicast it to the lamp of a single light."""
         if zone.group_id is None:
@@ -679,7 +705,7 @@ class SceneEngine:
                 await self._transport.async_command(lamp, cluster_id, command_id, payload)
         else:
             await self._transport.async_group_command(
-                zone.group_id, cluster_id, command_id, payload
+                zone.group_id, cluster_id, command_id, payload, expect_on=expect_on
             )
 
     async def _async_recall_lamp(self, lamp: Lamp, recall: bytes, level: bytes) -> bool:
